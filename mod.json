@@ -3,10 +3,10 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"id": "yourname.tiktok-speed",
+	"id": "qwertyvqwrty-beep.tiktok-speed",
 	"name": "TikTok Speed",
 	"version": "v1.0.0",
-	"developer": "yourname",
+	"developer": "qwertyvqwrty-beep",
 	"description": "Numpad + / - changes game speed by a fixed step. Hook it to TikTok gifts with TikFinity.",
 	"settings": {
 		"step": {
