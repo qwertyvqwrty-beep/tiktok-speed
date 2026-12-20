@@ -1,0 +1,39 @@
+{
+	"geode": "6.0.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "yourname.tiktok-speed",
+	"name": "TikTok Speed",
+	"version": "v1.0.0",
+	"developer": "yourname",
+	"description": "Numpad + / - changes game speed by a fixed step. Hook it to TikTok gifts with TikFinity.",
+	"settings": {
+		"step": {
+			"type": "float",
+			"name": "Step per press",
+			"default": 0.05,
+			"min": 0.01,
+			"max": 1.0
+		},
+		"min-speed": {
+			"type": "float",
+			"name": "Minimum speed",
+			"default": 0.1,
+			"min": 0.01,
+			"max": 1.0
+		},
+		"max-speed": {
+			"type": "float",
+			"name": "Maximum speed",
+			"default": 25.0,
+			"min": 1.0,
+			"max": 100.0
+		},
+		"reset-on-exit": {
+			"type": "bool",
+			"name": "Reset speed when leaving a level",
+			"default": true
+		}
+	}
+}
