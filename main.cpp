@@ -22,6 +22,18 @@ static std::atomic<int> g_pendingUp{0};
 static std::atomic<int> g_pendingDown{0};
 static std::atomic<int> g_pendingReset{0};
 static std::atomic<int> g_pendingRestart{0};
+static std::atomic<int> g_pendingTimeStop{0};
+
+// Time stop: the game is frozen for this many real seconds (change the 10 if you want).
+static constexpr double kTimeStopSeconds = 10.0;
+static std::chrono::steady_clock::time_point g_timeStopUntil{};
+
+// Seconds of time stop left, 0 if it is not active.
+static double timeStopRemaining() {
+	auto now = std::chrono::steady_clock::now();
+	if (now >= g_timeStopUntil) return 0.0;
+	return std::chrono::duration<double>(g_timeStopUntil - now).count();
+}
 
 static void changeSpeed(double delta) {
 	auto mod = Mod::get();
@@ -31,6 +43,26 @@ static void changeSpeed(double delta) {
 	double next = g_speed + delta;
 	next = std::round(next * 100.0) / 100.0; // avoid float drift
 	g_speed = std::clamp(next, minSpeed, maxSpeed);
+}
+
+// Makes music and sound effects follow the game speed (pitch shifts with it).
+static void applyAudioSpeed(bool stopped) {
+	auto engine = FMODAudioEngine::sharedEngine();
+	if (!engine || !engine->m_system) return;
+
+	FMOD::ChannelGroup* master = nullptr;
+	if (engine->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) {
+		// FMOD pitch only accepts a limited range
+		float pitch = static_cast<float>(std::clamp(g_speed, 0.1, 10.0));
+		master->setPitch(pitch);
+
+		// Pause all sound while time is stopped, resume when it ends.
+		static bool wasStopped = false;
+		if (stopped != wasStopped) {
+			master->setPaused(stopped);
+			wasStopped = stopped;
+		}
+	}
 }
 
 #ifdef GEODE_IS_WINDOWS
@@ -57,7 +89,9 @@ static void startKeyThread() {
 		bool downDown = false;
 		bool resetDown = false;
 		bool restartDown = false;
+		bool timeStopDown = false;
 		while (true) {
+			pollKey(VK_NUMPAD0, timeStopDown, g_pendingTimeStop); // Numpad 0 (NumLock on)
 			pollKey(VK_DIVIDE, restartDown, g_pendingRestart); // Numpad /
 			pollKey(VK_ADD, upDown, g_pendingUp);           // Numpad +
 			pollKey(VK_SUBTRACT, downDown, g_pendingDown);  // Numpad -
@@ -92,7 +126,18 @@ class $modify(SpeedScheduler, CCScheduler) {
 			}
 		}
 
-		CCScheduler::update(dt * static_cast<float>(g_speed));
+		// Numpad 0 -> freeze the game for kTimeStopSeconds (pressing again restarts the timer)
+		if (g_pendingTimeStop.exchange(0) > 0) {
+			g_timeStopUntil = std::chrono::steady_clock::now() +
+				std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+					std::chrono::duration<double>(kTimeStopSeconds));
+		}
+		bool stopped = timeStopRemaining() > 0.0;
+
+		applyAudioSpeed(stopped);
+
+		float scale = stopped ? 0.f : static_cast<float>(g_speed);
+		CCScheduler::update(dt * scale);
 	}
 };
 
@@ -118,7 +163,12 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 	void postUpdate(float dt) {
 		PlayLayer::postUpdate(dt);
 		if (m_fields->label) {
-			m_fields->label->setString(fmt::format("SPEED: x{:.2f}", g_speed).c_str());
+			double left = timeStopRemaining();
+			if (left > 0.0) {
+				m_fields->label->setString(fmt::format("TIME STOP: {:.0f}s", std::ceil(left)).c_str());
+			} else {
+				m_fields->label->setString(fmt::format("SPEED: x{:.2f}", g_speed).c_str());
+			}
 		}
 	}
 
