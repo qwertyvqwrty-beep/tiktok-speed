@@ -1,6 +1,8 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <random>
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,7 @@ static std::atomic<int> g_pendingDown{0};
 static std::atomic<int> g_pendingReset{0};
 static std::atomic<int> g_pendingRestart{0};
 static std::atomic<int> g_pendingTimeStop{0};
+static std::atomic<int> g_pendingMistakeToggle{0};
 
 // Time stop: the game is frozen for this many real seconds (change the 10 if you want).
 static constexpr double kTimeStopSeconds = 10.0;
@@ -43,6 +46,34 @@ static void changeSpeed(double delta) {
 	double next = g_speed + delta;
 	next = std::round(next * 100.0) / 100.0; // avoid float drift
 	g_speed = std::clamp(next, minSpeed, maxSpeed);
+}
+
+// ---- Random mistakes for bots / macros (Numpad 9 turns them on/off) ----
+// Every jump click has a small chance to be skipped, and the chance grows with
+// the game speed: almost never at x1, sometimes at x3, often at x5, constantly at x10.
+//   chance per click = kMistakeBase * speed ^ kMistakeExponent  (never above kMistakeMaxChance)
+static constexpr double kMistakeBase = 0.0005;    // chance per click at x1.0
+static constexpr double kMistakeExponent = 2.0;   // how fast the chance grows with speed
+static constexpr double kMistakeMaxChance = 0.3;  // upper limit
+
+static bool g_mistakes = true;                  // on by default, Numpad 9 toggles it
+static bool g_skipRelease[2] = {false, false};  // skip the release that belongs to a skipped click
+
+static float randomRange(float a, float b) {
+	static std::mt19937 rng{std::random_device{}()};
+	std::uniform_real_distribution<float> dist(a, b);
+	return dist(rng);
+}
+
+static double mistakeChance() {
+	double chance = kMistakeBase * std::pow(g_speed, kMistakeExponent);
+	return std::min(chance, kMistakeMaxChance);
+}
+
+// Called at the start of every attempt and when mistakes are toggled.
+static void planMistake() {
+	g_skipRelease[0] = false;
+	g_skipRelease[1] = false;
 }
 
 // Makes music and sound effects follow the game speed (pitch shifts with it).
@@ -90,8 +121,10 @@ static void startKeyThread() {
 		bool resetDown = false;
 		bool restartDown = false;
 		bool timeStopDown = false;
+		bool mistakeToggleDown = false;
 		while (true) {
 			pollKey(VK_NUMPAD0, timeStopDown, g_pendingTimeStop); // Numpad 0 (NumLock on)
+			pollKey(VK_NUMPAD9, mistakeToggleDown, g_pendingMistakeToggle); // Numpad 9 (NumLock on)
 			pollKey(VK_DIVIDE, restartDown, g_pendingRestart); // Numpad /
 			pollKey(VK_ADD, upDown, g_pendingUp);           // Numpad +
 			pollKey(VK_SUBTRACT, downDown, g_pendingDown);  // Numpad -
@@ -132,6 +165,12 @@ class $modify(SpeedScheduler, CCScheduler) {
 				std::chrono::duration_cast<std::chrono::steady_clock::duration>(
 					std::chrono::duration<double>(kTimeStopSeconds));
 		}
+		// Numpad 9 -> turn random mistakes on/off
+		if (g_pendingMistakeToggle.exchange(0) > 0) {
+			g_mistakes = !g_mistakes;
+			planMistake();
+		}
+
 		bool stopped = timeStopRemaining() > 0.0;
 
 		applyAudioSpeed(stopped);
@@ -156,6 +195,7 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 		label->setOpacity(200);
 		this->addChild(label, 1000);
 		m_fields->label = label;
+		planMistake();
 
 		return true;
 	}
@@ -167,9 +207,16 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 			if (left > 0.0) {
 				m_fields->label->setString(fmt::format("TIME STOP: {:.0f}s", std::ceil(left)).c_str());
 			} else {
-				m_fields->label->setString(fmt::format("SPEED: x{:.2f}", g_speed).c_str());
+				m_fields->label->setString(
+					fmt::format("SPEED: x{:.2f}{}", g_speed, g_mistakes ? "  |  MISTAKES ON" : "").c_str()
+				);
 			}
 		}
+	}
+
+	void resetLevel() {
+		PlayLayer::resetLevel();
+		planMistake();
 	}
 
 	void onQuit() {
@@ -177,5 +224,26 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 			g_speed = 1.0;
 		}
 		PlayLayer::onQuit();
+	}
+};
+
+// Skips a jump click now and then; more often the faster the game runs.
+class $modify(MistakeBaseLayer, GJBaseGameLayer) {
+	void handleButton(bool down, int button, bool isPlayer1) {
+		if (g_mistakes && button == 1) {
+			int idx = isPlayer1 ? 0 : 1;
+
+			// The release that belongs to a skipped click is skipped too.
+			if (!down && g_skipRelease[idx]) {
+				g_skipRelease[idx] = false;
+				return;
+			}
+
+			if (down && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
+				g_skipRelease[idx] = true;
+				return; // this click never happens
+			}
+		}
+		GJBaseGameLayer::handleButton(down, button, isPlayer1);
 	}
 };
