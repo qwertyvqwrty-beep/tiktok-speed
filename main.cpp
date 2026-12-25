@@ -48,15 +48,25 @@ static void changeSpeed(double delta) {
 	g_speed = std::clamp(next, minSpeed, maxSpeed);
 }
 
-// ---- Random mistakes for bots / macros (Numpad 9 turns them on/off) ----
-// Every jump click has a small chance to be skipped, and the chance grows with
-// the game speed: almost never at x1, sometimes at x3, often at x5, constantly at x10.
-//   chance per click = kMistakeBase * speed ^ kMistakeExponent  (never above kMistakeMaxChance)
-static constexpr double kMistakeBase = 0.0005;    // chance per click at x1.0
-static constexpr double kMistakeExponent = 2.0;   // how fast the chance grows with speed
-static constexpr double kMistakeMaxChance = 0.3;  // upper limit
+// ---- Mistakes for bots / macros (Numpad 9 turns them on/off) ----
+// 1) EVERY attempt gets one planned mistake at a random level percent
+//    (that jump and the next ones are skipped, so the cube really dies).
+// 2) On top of that, every jump click can be skipped by chance, and the chance
+//    grows with the game speed. From x3 it grows much faster.
+//      chance per click = kMistakeBase * speed ^ kMistakeExponent
+//      from x3 it is multiplied by kHighSpeedMultiplier * (1 + (speed - 3) * 0.5)
+static constexpr float kMistakeMinPercent = 5.f;       // earliest percent of the planned mistake
+static constexpr float kMistakeMaxPercent = 95.f;      // latest percent of the planned mistake
+static constexpr int kFailClicks = 3;                  // jump clicks skipped when a mistake happens
+
+static constexpr double kMistakeBase = 0.0005;         // random chance per click at x1.0
+static constexpr double kMistakeExponent = 2.0;        // growth with speed
+static constexpr double kHighSpeedMultiplier = 3.0;    // extra chance from x3 and up
+static constexpr double kMistakeMaxChance = 0.5;       // upper limit per click
 
 static bool g_mistakes = true;                  // on by default, Numpad 9 toggles it
+static float g_mistakeAt = -1.f;                // percent of this attempt's planned mistake
+static int g_failClicksLeft = 0;                // jump clicks still to skip after a mistake
 static bool g_skipRelease[2] = {false, false};  // skip the release that belongs to a skipped click
 
 static float randomRange(float a, float b) {
@@ -67,6 +77,9 @@ static float randomRange(float a, float b) {
 
 static double mistakeChance() {
 	double chance = kMistakeBase * std::pow(g_speed, kMistakeExponent);
+	if (g_speed >= 3.0) {
+		chance *= kHighSpeedMultiplier * (1.0 + (g_speed - 3.0) * 0.5);
+	}
 	return std::min(chance, kMistakeMaxChance);
 }
 
@@ -74,6 +87,16 @@ static double mistakeChance() {
 static void planMistake() {
 	g_skipRelease[0] = false;
 	g_skipRelease[1] = false;
+	g_failClicksLeft = 0;
+	g_mistakeAt = -1.f;
+	if (!g_mistakes) return;
+
+	float current = 0.f;
+	if (auto pl = PlayLayer::get()) current = pl->getCurrentPercent();
+
+	float lo = std::max(kMistakeMinPercent, current + 1.f);
+	float hi = std::max(lo + 1.f, kMistakeMaxPercent);
+	g_mistakeAt = randomRange(lo, hi);
 }
 
 // Makes music and sound effects follow the game speed (pitch shifts with it).
@@ -207,9 +230,7 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 			if (left > 0.0) {
 				m_fields->label->setString(fmt::format("TIME STOP: {:.0f}s", std::ceil(left)).c_str());
 			} else {
-				m_fields->label->setString(
-					fmt::format("SPEED: x{:.2f}{}", g_speed, g_mistakes ? "  |  MISTAKES ON" : "").c_str()
-				);
+				m_fields->label->setString(fmt::format("SPEED: x{:.2f}", g_speed).c_str());
 			}
 		}
 	}
@@ -227,7 +248,7 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 	}
 };
 
-// Skips a jump click now and then; more often the faster the game runs.
+// Skips jump clicks: once per attempt at the planned percent, and by chance depending on speed.
 class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 	void handleButton(bool down, int button, bool isPlayer1) {
 		if (g_mistakes && button == 1) {
@@ -239,9 +260,35 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 				return;
 			}
 
-			if (down && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
-				g_skipRelease[idx] = true;
-				return; // this click never happens
+			if (down) {
+				bool miss = false;
+
+				// Keep skipping until the planned mistake has really done its job.
+				if (g_failClicksLeft > 0) {
+					g_failClicksLeft--;
+					miss = true;
+				}
+
+				// The planned mistake of this attempt.
+				if (!miss && g_mistakeAt >= 0.f) {
+					if (auto pl = PlayLayer::get()) {
+						if (pl->getCurrentPercent() >= g_mistakeAt) {
+							g_mistakeAt = -1.f;
+							g_failClicksLeft = kFailClicks - 1;
+							miss = true;
+						}
+					}
+				}
+
+				// Random mistake, more likely at high speed.
+				if (!miss && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
+					miss = true;
+				}
+
+				if (miss) {
+					g_skipRelease[idx] = true;
+					return; // this click never happens
+				}
 			}
 		}
 		GJBaseGameLayer::handleButton(down, button, isPlayer1);
