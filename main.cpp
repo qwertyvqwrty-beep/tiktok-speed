@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <thread>
 
@@ -65,10 +66,24 @@ static constexpr double kHighSpeedMultiplier = 4.0;    // extra chance from that
 static constexpr double kHighSpeedGrowth = 1.0;        // how fast the extra chance keeps growing
 static constexpr double kMistakeMaxChance = 0.5;       // upper limit per click
 
+// The "wall": every attempt the cube is killed at a random percent between these two,
+// so the level can never be finished while mistakes are on.
+static constexpr float kWallMinPercent = 97.f;
+static constexpr float kWallMaxPercent = 98.f;
+static float g_wallAt = 1000.f;                 // percent of this attempt's wall (1000 = no wall)
+
 static bool g_mistakes = true;                  // on by default, Numpad 9 toggles it
 static float g_mistakeAt = -1.f;                // percent of this attempt's planned mistake
 static bool g_failing = false;                  // after the planned mistake: skip EVERY jump until the attempt ends
 static bool g_skipRelease[2] = {false, false};  // skip the release that belongs to a skipped click
+
+// Second kind of mistake: "wrong jumps" (random extra clicks at wrong moments).
+static constexpr float kWrongJumpsShare = 0.5f;     // share of mistakes that are wrong jumps instead of a skipped click
+static constexpr float kWrongJumpChance = 0.12f;    // chance per frame of an extra jump while it is active
+static constexpr int kWrongJumpBurstFrames = 40;    // length of a wrong-jumps burst for random mistakes (frames)
+static int g_wrongJumpFrames = 0;                   // frames of wrong jumps still to do (INT_MAX = until the attempt ends)
+static bool g_wrongJumpHeld = false;                // an extra jump is currently held down
+static bool g_injecting = false;                    // true while the mod itself sends a click
 
 static float randomRange(float a, float b) {
 	static std::mt19937 rng{std::random_device{}()};
@@ -89,7 +104,10 @@ static void planMistake() {
 	g_skipRelease[0] = false;
 	g_skipRelease[1] = false;
 	g_failing = false;
+	g_wrongJumpFrames = 0;
+	g_wrongJumpHeld = false;
 	g_mistakeAt = -1.f;
+	g_wallAt = g_mistakes ? randomRange(kWallMinPercent, kWallMaxPercent) : 1000.f;
 	if (!g_mistakes) return;
 
 	float current = 0.f;
@@ -241,12 +259,63 @@ static int speedFace() {
 	return 10;
 }
 
+// ---- Vignette: dark/colored edges of the screen, same color as the speed text ----
+static ccColor3B vignetteColor() {
+	return timeStopRemaining() > 0.0 ? ccColor3B{120, 220, 255} : speedColor();
+}
+
+static GLubyte vignetteAlpha() {
+	if (timeStopRemaining() > 0.0) return 110;
+	double t = std::clamp((g_speed - 1.0) / 9.0, 0.0, 1.0); // full strength at x10
+	return static_cast<GLubyte>(t * 190.0);
+}
+
 class $modify(SpeedPlayLayer, PlayLayer) {
 	struct Fields {
 		CCLabelBMFont* label = nullptr;
 		GJDifficultySprite* face = nullptr;
 		int faceId = -999;
+		CCLayerGradient* vignette[4] = {nullptr, nullptr, nullptr, nullptr};
 	};
+
+	// Four gradient strips along the screen edges: top, bottom, left, right.
+	void createVignette() {
+		auto win = CCDirector::get()->getWinSize();
+		float edgeV = win.height * 0.28f;
+		float edgeH = win.width * 0.2f;
+		ccColor4B none{0, 0, 0, 0};
+
+		CCPoint dirs[4] = {CCPoint{0.f, -1.f}, CCPoint{0.f, 1.f}, CCPoint{1.f, 0.f}, CCPoint{-1.f, 0.f}};
+		CCSize sizes[4] = {
+			CCSize{win.width, edgeV}, CCSize{win.width, edgeV},
+			CCSize{edgeH, win.height}, CCSize{edgeH, win.height}
+		};
+		CCPoint pos[4] = {
+			CCPoint{0.f, win.height - edgeV}, CCPoint{0.f, 0.f},
+			CCPoint{0.f, 0.f}, CCPoint{win.width - edgeH, 0.f}
+		};
+
+		for (int i = 0; i < 4; i++) {
+			auto g = CCLayerGradient::create(none, none, dirs[i]);
+			g->setContentSize(sizes[i]);
+			g->setPosition(pos[i]);
+			this->addChild(g, 900);
+			m_fields->vignette[i] = g;
+		}
+	}
+
+	void updateVignette() {
+		auto color = vignetteColor();
+		GLubyte alpha = vignetteAlpha();
+		for (auto g : m_fields->vignette) {
+			if (!g) continue;
+			g->setStartColor(color);
+			g->setEndColor(color);
+			g->setStartOpacity(alpha);
+			g->setEndOpacity(0);
+			g->setVisible(alpha > 0);
+		}
+	}
 
 	// Creates the difficulty face again whenever the face for the current speed changes.
 	void refreshFace() {
@@ -275,6 +344,7 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 		label->setOpacity(235);
 		this->addChild(label, 1000);
 		m_fields->label = label;
+		createVignette();
 		planMistake();
 
 		return true;
@@ -282,6 +352,30 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 
 	void postUpdate(float dt) {
 		PlayLayer::postUpdate(dt);
+
+		// The wall: the cube dies right before the end of the level.
+		if (g_mistakes && m_player1 && !m_player1->m_isDead && this->getCurrentPercent() >= g_wallAt) {
+			g_wallAt = 1000.f; // only once per attempt
+			this->destroyPlayer(m_player1, m_anticheatSpike);
+		}
+
+		// Wrong jumps: random extra clicks at wrong moments.
+		if (g_wrongJumpHeld || g_wrongJumpFrames > 0) {
+			bool canClick = m_player1 && !m_player1->m_isDead && timeStopRemaining() <= 0.0;
+			g_injecting = true;
+			if (g_wrongJumpHeld) {
+				this->handleButton(false, 1, true);   // let go of the extra jump
+				g_wrongJumpHeld = false;
+			} else if (canClick && randomRange(0.f, 1.f) < kWrongJumpChance) {
+				this->handleButton(true, 1, true);    // extra jump
+				g_wrongJumpHeld = true;
+			}
+			g_injecting = false;
+			if (g_wrongJumpFrames > 0 && g_wrongJumpFrames != INT_MAX) g_wrongJumpFrames--;
+		}
+
+		updateVignette();
+
 		if (m_fields->label) {
 			double left = timeStopRemaining();
 			if (left > 0.0) {
@@ -317,6 +411,12 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 // Skips jump clicks: once per attempt at the planned percent, and by chance depending on speed.
 class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 	void handleButton(bool down, int button, bool isPlayer1) {
+		// Clicks sent by the mod itself (wrong jumps) always go through.
+		if (g_injecting) {
+			GJBaseGameLayer::handleButton(down, button, isPlayer1);
+			return;
+		}
+
 		if (g_mistakes && button == 1) {
 			int idx = isPlayer1 ? 0 : 1;
 
@@ -341,6 +441,8 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 						if (pl->getCurrentPercent() >= g_mistakeAt) {
 							g_mistakeAt = -1.f;
 							g_failing = true;
+							// Half of the time the cube also jumps at wrong moments until it dies.
+							if (randomRange(0.f, 1.f) < kWrongJumpsShare) g_wrongJumpFrames = INT_MAX;
 							miss = true;
 						}
 					}
@@ -348,7 +450,12 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 
 				// Random mistake, more likely at high speed.
 				if (!miss && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
-					miss = true;
+					if (randomRange(0.f, 1.f) < kWrongJumpsShare) {
+						// A burst of wrong jumps; this click still happens.
+						g_wrongJumpFrames = std::max(g_wrongJumpFrames, kWrongJumpBurstFrames);
+					} else {
+						miss = true; // this click is skipped
+					}
 				}
 
 				if (miss) {
