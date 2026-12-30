@@ -27,6 +27,12 @@ static std::atomic<int> g_pendingReset{0};
 static std::atomic<int> g_pendingRestart{0};
 static std::atomic<int> g_pendingTimeStop{0};
 static std::atomic<int> g_pendingMistakeToggle{0};
+static std::atomic<int> g_pendingFineUp{0};
+static std::atomic<int> g_pendingFineDown{0};
+static std::atomic<int> g_pendingFineRandom{0};
+
+// Small speed change for chat comments (Numpad 8 = +, Numpad 2 = -, Numpad 5 = random + or -).
+static constexpr double kFineStep = 0.01;
 
 // Time stop: the game is frozen for this many real seconds (change the 10 if you want).
 static constexpr double kTimeStopSeconds = 10.0;
@@ -51,25 +57,24 @@ static void changeSpeed(double delta) {
 
 // ---- Mistakes for bots / macros (Numpad 9 turns them on/off) ----
 // 1) EVERY attempt gets one planned mistake at a random level percent
-//    (that jump and the next ones are skipped, so the cube really dies).
-// 2) On top of that, every jump click can be skipped by chance, and the chance
-//    grows with the game speed. From x2 it grows much faster.
-//      chance per click = kMistakeBase * speed ^ kMistakeExponent
-//      from kHighSpeedStart it is multiplied by kHighSpeedMultiplier * (1 + (speed - kHighSpeedStart) * kHighSpeedGrowth)
+//    (that jump and all the next ones are skipped, so the cube really dies).
+// 2) On top of that, every jump click can be skipped by chance. The chance goes up
+//    a little every time the speed rises by kMistakeStepSize, starting from x1:
+//      chance per click = kMistakeBase * kMistakeStepGrowth ^ (steps above x1.0)
+// 3) Only below kWrongJumpsMaxSpeed some of the random mistakes are "wrong jumps"
+//    (a burst of extra clicks) instead of a skipped click.
 static constexpr float kMistakeMinPercent = 5.f;       // earliest percent of the planned mistake
 static constexpr float kMistakeMaxPercent = 95.f;      // latest percent of the planned mistake
 
-static constexpr double kMistakeBase = 0.0005;         // random chance per click at x1.0
-static constexpr double kMistakeExponent = 2.0;        // growth with speed
-static constexpr double kHighSpeedStart = 2.0;         // from this speed the chance grows much faster
-static constexpr double kHighSpeedMultiplier = 4.0;    // extra chance from that speed up
-static constexpr double kHighSpeedGrowth = 1.0;        // how fast the extra chance keeps growing
+static constexpr double kMistakeBase = 0.003;          // random chance per click at x1.0
+static constexpr double kMistakeStepSize = 0.05;       // every time the speed goes up by this much...
+static constexpr double kMistakeStepGrowth = 1.0663;   // ...the chance gets this many times bigger (1.0663^10 is about 1.9)
 static constexpr double kMistakeMaxChance = 0.5;       // upper limit per click
 
 // The "wall": every attempt the cube is killed at a random percent between these two,
 // so the level can never be finished while mistakes are on.
-static constexpr float kWallMinPercent = 97.f;
-static constexpr float kWallMaxPercent = 98.f;
+static constexpr float kWallMinPercent = 94.5f;
+static constexpr float kWallMaxPercent = 95.5f;
 static float g_wallAt = 1000.f;                 // percent of this attempt's wall (1000 = no wall)
 
 static bool g_mistakes = true;                  // on by default, Numpad 9 toggles it
@@ -78,10 +83,11 @@ static bool g_failing = false;                  // after the planned mistake: sk
 static bool g_skipRelease[2] = {false, false};  // skip the release that belongs to a skipped click
 
 // Second kind of mistake: "wrong jumps" (random extra clicks at wrong moments).
-static constexpr float kWrongJumpsShare = 0.5f;     // share of mistakes that are wrong jumps instead of a skipped click
+static constexpr float kWrongJumpsShare = 0.5f;     // share of random mistakes that are wrong jumps (only below the speed below)
+static constexpr double kWrongJumpsMaxSpeed = 2.0;  // wrong jumps only happen below this speed
 static constexpr float kWrongJumpChance = 0.12f;    // chance per frame of an extra jump while it is active
 static constexpr int kWrongJumpBurstFrames = 40;    // length of a wrong-jumps burst for random mistakes (frames)
-static int g_wrongJumpFrames = 0;                   // frames of wrong jumps still to do (INT_MAX = until the attempt ends)
+static int g_wrongJumpFrames = 0;                   // frames of wrong jumps still to do (a short burst)
 static bool g_wrongJumpHeld = false;                // an extra jump is currently held down
 static bool g_injecting = false;                    // true while the mod itself sends a click
 
@@ -92,10 +98,9 @@ static float randomRange(float a, float b) {
 }
 
 static double mistakeChance() {
-	double chance = kMistakeBase * std::pow(g_speed, kMistakeExponent);
-	if (g_speed >= kHighSpeedStart) {
-		chance *= kHighSpeedMultiplier * (1.0 + (g_speed - kHighSpeedStart) * kHighSpeedGrowth);
-	}
+	// Whole steps of kMistakeStepSize the speed is above x1.0 (negative below x1.0).
+	double steps = std::floor((g_speed - 1.0) / kMistakeStepSize + 1e-9);
+	double chance = kMistakeBase * std::pow(kMistakeStepGrowth, steps);
 	return std::min(chance, kMistakeMaxChance);
 }
 
@@ -164,9 +169,15 @@ static void startKeyThread() {
 		bool restartDown = false;
 		bool timeStopDown = false;
 		bool mistakeToggleDown = false;
+		bool fineUpDown = false;
+		bool fineDownDown = false;
+		bool fineRandomDown = false;
 		while (true) {
 			pollKey(VK_NUMPAD0, timeStopDown, g_pendingTimeStop); // Numpad 0 (NumLock on)
 			pollKey(VK_NUMPAD9, mistakeToggleDown, g_pendingMistakeToggle); // Numpad 9 (NumLock on)
+			pollKey(VK_NUMPAD8, fineUpDown, g_pendingFineUp);               // Numpad 8 (NumLock on)
+			pollKey(VK_NUMPAD2, fineDownDown, g_pendingFineDown);           // Numpad 2 (NumLock on)
+			pollKey(VK_NUMPAD5, fineRandomDown, g_pendingFineRandom);       // Numpad 5 (NumLock on)
 			pollKey(VK_DIVIDE, restartDown, g_pendingRestart); // Numpad /
 			pollKey(VK_ADD, upDown, g_pendingUp);           // Numpad +
 			pollKey(VK_SUBTRACT, downDown, g_pendingDown);  // Numpad -
@@ -207,6 +218,16 @@ class $modify(SpeedScheduler, CCScheduler) {
 				std::chrono::duration_cast<std::chrono::steady_clock::duration>(
 					std::chrono::duration<double>(kTimeStopSeconds));
 		}
+		// Numpad 8 / 2 / 5 -> small speed change (+0.01 / -0.01 / random one of them)
+		int fineUp = g_pendingFineUp.exchange(0);
+		int fineDown = g_pendingFineDown.exchange(0);
+		int fineRandom = g_pendingFineRandom.exchange(0);
+		if (fineUp > 0) changeSpeed(kFineStep * fineUp);
+		if (fineDown > 0) changeSpeed(-kFineStep * fineDown);
+		for (int i = 0; i < fineRandom; i++) {
+			changeSpeed(randomRange(0.f, 1.f) < 0.5f ? kFineStep : -kFineStep);
+		}
+
 		// Numpad 9 -> turn random mistakes on/off
 		if (g_pendingMistakeToggle.exchange(0) > 0) {
 			g_mistakes = !g_mistakes;
@@ -353,10 +374,22 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 	void postUpdate(float dt) {
 		PlayLayer::postUpdate(dt);
 
+		// A new attempt started (death, restart, checkpoint): plan its mistake and wall again.
+		// This is done here too, not only in resetLevel, because some bots restart the level
+		// in other ways and then the wall and the planned mistake would stay used up.
+		float percent = this->getCurrentPercent();
+		static float s_lastPercent = 0.f;
+		if (percent < s_lastPercent - 1.f) planMistake();
+		s_lastPercent = percent;
+
 		// The wall: the cube dies right before the end of the level.
-		if (g_mistakes && m_player1 && !m_player1->m_isDead && this->getCurrentPercent() >= g_wallAt) {
+		if (g_mistakes && m_player1 && !m_player1->m_isDead && percent >= g_wallAt) {
 			g_wallAt = 1000.f; // only once per attempt
 			this->destroyPlayer(m_player1, m_anticheatSpike);
+			// If something blocked the death, force a restart instead.
+			if (!m_player1->m_isDead) {
+				this->resetLevel();
+			}
 		}
 
 		// Wrong jumps: random extra clicks at wrong moments.
@@ -441,8 +474,6 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 						if (pl->getCurrentPercent() >= g_mistakeAt) {
 							g_mistakeAt = -1.f;
 							g_failing = true;
-							// Half of the time the cube also jumps at wrong moments until it dies.
-							if (randomRange(0.f, 1.f) < kWrongJumpsShare) g_wrongJumpFrames = INT_MAX;
 							miss = true;
 						}
 					}
@@ -450,7 +481,7 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 
 				// Random mistake, more likely at high speed.
 				if (!miss && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
-					if (randomRange(0.f, 1.f) < kWrongJumpsShare) {
+					if (g_speed < kWrongJumpsMaxSpeed && randomRange(0.f, 1.f) < kWrongJumpsShare) {
 						// A burst of wrong jumps; this click still happens.
 						g_wrongJumpFrames = std::max(g_wrongJumpFrames, kWrongJumpBurstFrames);
 					} else {
