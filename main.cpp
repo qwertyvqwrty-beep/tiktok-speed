@@ -71,6 +71,11 @@ static constexpr double kMistakeStepSize = 0.05;       // every time the speed g
 static constexpr double kMistakeStepGrowth = 1.0663;   // ...the chance gets this many times bigger (1.0663^10 is about 1.9)
 static constexpr double kMistakeMaxChance = 0.5;       // upper limit per click
 
+// The closer to the end of the level, the more likely a mistake: the chance is multiplied by
+//   1 + kProgressBoost * (percent / 100) ^ kProgressPower
+static constexpr double kProgressBoost = 60.0;
+static constexpr double kProgressPower = 3.0;
+
 // The "wall": every attempt the cube is killed at a random percent between these two,
 // so the level can never be finished while mistakes are on.
 static constexpr float kWallMinPercent = 94.5f;
@@ -97,10 +102,20 @@ static float randomRange(float a, float b) {
 	return dist(rng);
 }
 
-static double mistakeChance() {
+static float currentPercent() {
+	auto pl = PlayLayer::get();
+	return pl ? pl->getCurrentPercent() : 0.f;
+}
+
+static double mistakeChance(float percent) {
 	// Whole steps of kMistakeStepSize the speed is above x1.0 (negative below x1.0).
 	double steps = std::floor((g_speed - 1.0) / kMistakeStepSize + 1e-9);
 	double chance = kMistakeBase * std::pow(kMistakeStepGrowth, steps);
+
+	// Mistakes get more likely towards the end of the level.
+	double progress = std::clamp(static_cast<double>(percent) / 100.0, 0.0, 1.0);
+	chance *= 1.0 + kProgressBoost * std::pow(progress, kProgressPower);
+
 	return std::min(chance, kMistakeMaxChance);
 }
 
@@ -297,6 +312,7 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 		GJDifficultySprite* face = nullptr;
 		int faceId = -999;
 		CCLayerGradient* vignette[4] = {nullptr, nullptr, nullptr, nullptr};
+		double lastSpeed = 1.0; // speed shown last time, to notice changes
 	};
 
 	// Four gradient strips along the screen edges: top, bottom, left, right.
@@ -417,6 +433,19 @@ class $modify(SpeedPlayLayer, PlayLayer) {
 			} else {
 				m_fields->label->setString(fmt::format("SPEED: x{:.2f}", g_speed).c_str());
 				m_fields->label->setColor(speedColor());
+
+				// A small "pop" when the speed changes: bigger when faster, smaller when slower.
+				if (std::abs(g_speed - m_fields->lastSpeed) > 1e-6) {
+					float peak = g_speed > m_fields->lastSpeed ? 0.68f : 0.38f;
+					m_fields->lastSpeed = g_speed;
+					m_fields->label->stopAllActions();
+					m_fields->label->setScale(0.5f);
+					m_fields->label->runAction(CCSequence::create(
+						CCScaleTo::create(0.07f, peak),
+						CCScaleTo::create(0.14f, 0.5f),
+						nullptr
+					));
+				}
 			}
 
 			refreshFace();
@@ -480,7 +509,7 @@ class $modify(MistakeBaseLayer, GJBaseGameLayer) {
 				}
 
 				// Random mistake, more likely at high speed.
-				if (!miss && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance())) {
+				if (!miss && randomRange(0.f, 1.f) < static_cast<float>(mistakeChance(currentPercent()))) {
 					if (g_speed < kWrongJumpsMaxSpeed && randomRange(0.f, 1.f) < kWrongJumpsShare) {
 						// A burst of wrong jumps; this click still happens.
 						g_wrongJumpFrames = std::max(g_wrongJumpFrames, kWrongJumpBurstFrames);
